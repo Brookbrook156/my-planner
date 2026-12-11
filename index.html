@@ -48,28 +48,105 @@ if ('serviceWorker' in navigator && location.protocol === 'https:') { navigator.
 </script><script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/dist/umd/supabase.min.js"></script>
 <script>
 (function(){
- const $=id=>document.getElementById(id), status=t=>{$('cloud-status').textContent=t};
- const confKey='myPlannerSupabaseConfigV1';let client=null,user=null,rowId=null,revision=0,timer=null,writing=false;
+ const $=id=>document.getElementById(id),status=t=>{$('cloud-status').textContent=t};
+ const confKey='myPlannerSupabaseConfigV1';
+ let client=null,user=null,rowId=null,revision=0,timer=null,writing=false,dirty=false;
+ let channel=null,poller=null,lastCloudStamp='',initializing=false,conflict=false;
  const config=()=>{try{return JSON.parse(localStorage.getItem(confKey)||'null')}catch{return null}};
  function ui(){ $('cloud-config').hidden=!!client; $('cloud-auth').hidden=!client||!!user; $('cloud-user').hidden=!user; $('cloud-identity').textContent=user?'Signed in: '+user.email:''; }
  function valid(u,k){return /^https:\/\/[a-z0-9-]+\.supabase\.co\/?$/i.test(u)&&/^(sb_publishable_|eyJ)/.test(k)}
- async function connect(u,k){if(!valid(u,k)){status('Check the project URL and publishable key. Never use a secret key.');return}if(!window.supabase?.createClient){status('Supabase library did not load. Check your internet connection.');return}
- try{client=window.supabase.createClient(u.replace(/\/$/,''),k,{auth:{persistSession:true,autoRefreshToken:true,detectSessionInUrl:true}});localStorage.setItem(confKey,JSON.stringify({url:u,key:k}));client.auth.onAuthStateChange((_event,session)=>{const next=session?.user||null;if(next?.id!==user?.id){user=next;rowId=null;ui();if(user)setTimeout(()=>loadCloud(),0)}else{user=next;ui()}});let {data:{session},error}=await client.auth.getSession();if(error)throw error;user=session?.user||null;ui();if(user)await loadCloud();else status('Project connected. Sign in to access your private planner.')}catch(e){status('Connection failed: '+e.message);client=null;ui()}}
- async function loadCloud(){if(!user)return;status('Checking your cloud planner…');let {data:rows,error}=await client.from('planner_entries').select('id,details,updated_at').eq('user_id',user.id).eq('entry_type','planner_snapshot').eq('title','2027').order('updated_at',{ascending:false}).limit(1);if(error){status('Could not read cloud data: '+error.message);return}let row=rows?.[0];rowId=row?.id||null;let remote=row?.details?.entries;let local=window.plannerCloudGet?.()||{};if(remote&&typeof remote==='object'){
- if(Object.keys(local).length&&JSON.stringify(local)!==JSON.stringify(remote)){
- status('Cloud and this device have different entries. Choose which version to use.');if(confirm('Cloud data exists. Load cloud entries on this device? Cancel keeps local entries untouched.')){window.plannerCloudLoad(remote);status('Cloud entries loaded. Changes will sync automatically.')}else status('Kept local entries. To send them to cloud, use “Upload this device’s saved entries”.')
- }else{window.plannerCloudLoad(remote);status('Cloud entries loaded. Changes will sync automatically.')}}else status('Signed in. Cloud is empty; your local entries are safe. Use “Upload this device’s saved entries” to start syncing.')}
- async function upload(){if(!user){status('Sign in before syncing.');return}if(writing){revision++;return}writing=true;let rev=revision;let entries=window.plannerCloudGet?.()||{};status('Saving entries to your private cloud…');try{let payload={user_id:user.id,entry_type:'planner_snapshot',title:'2027',details:{entries},updated_at:new Date().toISOString()};let result;if(rowId){result=await client.from('planner_entries').update(payload).eq('id',rowId).eq('user_id',user.id).select('id').single()}else{result=await client.from('planner_entries').insert(payload).select('id').single()}if(result.error)throw result.error;rowId=result.data.id;status('Saved to Supabase ✓');}catch(e){status('Cloud save failed: '+e.message+' — local entries are still saved.')}finally{writing=false;if(revision!==rev)schedule()}}
- function schedule(){if(!user)return;clearTimeout(timer);timer=setTimeout(upload,1100)}
- window.plannerCloudSignedIn=()=>!!user;window.plannerCloudChanged=()=>{revision++;schedule()};window.plannerCloudGet=()=>({...data});window.plannerCloudLoad=entries=>{data={...entries};localStorage.setItem(key,JSON.stringify(data));render()};
+ function editableFocused(){let a=document.activeElement;return a&&appVisible()&&(a.matches('input,textarea,select')||a.isContentEditable)}
+ function appVisible(){return !document.getElementById('planner-app').hidden}
+ function cleanup(){clearTimeout(timer);clearInterval(poller);poller=null;if(channel&&client)client.removeChannel(channel);channel=null;}
+ function same(a,b){return JSON.stringify(a)===JSON.stringify(b)}
+ function applyRemote(entries,stamp){window.plannerCloudLoad(entries);lastCloudStamp=stamp||lastCloudStamp;dirty=false;conflict=false;status('Updated from your private cloud ✓')}
+ async function checkCloud(manual=false){
+  if(!user||!client||writing||initializing)return;
+  const activeUser=user.id;
+  if(manual)status('Checking your cloud planner…');
+  const {data:rows,error}=await client.from('planner_entries').select('id,details,updated_at').eq('user_id',activeUser).eq('entry_type','planner_snapshot').eq('title','2027').order('updated_at',{ascending:false}).limit(1);
+  if(!user||user.id!==activeUser)return;
+  if(error){if(manual)status('Could not read cloud data: '+error.message);return}
+  const row=rows?.[0];if(!row){if(manual)status('Cloud is empty. Your local entries are safe.');return}
+  rowId=row.id;
+  const remote=row.details?.entries,stamp=row.updated_at||'';
+  if(!remote||typeof remote!=='object'||Array.isArray(remote))return;
+  const local=window.plannerCloudGet?.()||{};
+  if(same(local,remote)){lastCloudStamp=stamp;if(manual)status('Your planner is up to date ✓');return}
+  // Never overwrite unsent edits or a field currently being typed.
+  if(dirty||writing||editableFocused()){
+   if(stamp!==lastCloudStamp||manual){conflict=true;status('Another version is in the cloud. Your local changes are safe. Export a backup, then choose Upload or Refresh to resolve.');}
+   return;
+  }
+  // On first connection, an older device may have independent unsynced entries.
+  if(!lastCloudStamp&&Object.keys(local).length){
+   if(manual&&confirm('Cloud data differs from entries on this device. Load cloud entries? Cancel keeps this device unchanged.'))applyRemote(remote,stamp);
+   else status('Cloud data differs from this device. Use Refresh from cloud to choose which version to keep.');
+   return;
+  }
+  if(conflict&&!manual)return;
+  if(manual&&Object.keys(local).length&&!confirm('Replace this device’s entries with cloud entries? Cancel keeps local entries.'))return;
+  applyRemote(remote,stamp);
+ }
+ function startWatching(){
+  clearInterval(poller);if(channel&&client)client.removeChannel(channel);
+  if(!client||!user)return;
+  // Realtime needs planner_entries included in Supabase's realtime publication.
+  channel=client.channel('planner-live-'+user.id)
+   .on('postgres_changes',{event:'*',schema:'public',table:'planner_entries',filter:'user_id=eq.'+user.id},()=>{checkCloud(false)})
+   .subscribe();
+  // Fallback when realtime is not enabled; also catches missed events after sleep.
+  poller=setInterval(()=>{if(!document.hidden)checkCloud(false)},7000);
+ }
+ async function connect(u,k){
+  if(!valid(u,k)){status('Check the project URL and publishable key. Never use a secret key.');return}
+  if(!window.supabase?.createClient){status('Supabase library did not load. Check your internet connection.');return}
+  try{
+   cleanup();client=window.supabase.createClient(u.replace(/\/$/,''),k,{auth:{persistSession:true,autoRefreshToken:true,detectSessionInUrl:true}});
+   localStorage.setItem(confKey,JSON.stringify({url:u,key:k}));
+   client.auth.onAuthStateChange((_event,session)=>{
+    const next=session?.user||null;
+    if(next?.id!==user?.id){cleanup();user=next;rowId=null;lastCloudStamp='';dirty=false;conflict=false;ui();if(user)setTimeout(async()=>{await checkCloud(true);startWatching()},0)}
+    else{user=next;ui()}
+   });
+   const {data:{session},error}=await client.auth.getSession();if(error)throw error;
+   user=session?.user||null;ui();
+   if(user){await checkCloud(true);startWatching()}
+   else status('Project connected. Sign in to access your private planner.');
+  }catch(e){status('Connection failed: '+e.message);cleanup();client=null;ui()}
+ }
+ async function upload(){
+  if(!user){status('Sign in before syncing.');return}
+  if(writing)return;
+  writing=true;clearTimeout(timer);const rev=revision,entries=window.plannerCloudGet?.()||{};
+  status('Saving entries to your private cloud…');
+  try{
+   const payload={user_id:user.id,entry_type:'planner_snapshot',title:'2027',details:{entries},updated_at:new Date().toISOString()};
+   let result;
+   if(rowId)result=await client.from('planner_entries').update(payload).eq('id',rowId).eq('user_id',user.id).select('id,updated_at').single();
+   else result=await client.from('planner_entries').insert(payload).select('id,updated_at').single();
+   if(result.error)throw result.error;
+   rowId=result.data.id;lastCloudStamp=result.data.updated_at||payload.updated_at;
+   if(revision===rev){dirty=false;conflict=false}
+   status('Saved to Supabase ✓');
+  }catch(e){dirty=true;status('Cloud save failed: '+e.message+' — local entries are still saved.');}
+  finally{writing=false;if(revision!==rev)schedule()}
+ }
+ function schedule(){if(!user||conflict)return;clearTimeout(timer);timer=setTimeout(upload,1300)}
+ window.plannerCloudSignedIn=()=>!!user;
+ window.plannerCloudChanged=()=>{revision++;dirty=true;schedule()};
+ window.plannerCloudGet=()=>({...data});
+ window.plannerCloudLoad=entries=>{data={...entries};localStorage.setItem(key,JSON.stringify(data));render()};
  $('cloud-connect').onclick=()=>connect($('cloud-url').value.trim(),$('cloud-key').value.trim());
  $('cloud-login').onclick=async()=>{let {error}=await client.auth.signInWithPassword({email:$('cloud-email').value.trim(),password:$('cloud-password').value});if(error)status(error.message)};
- $('cloud-signup').onclick=async()=>{let {error}=await client.auth.signUp({email:$('cloud-email').value.trim(),password:$('cloud-password').value});status(error?error.message:'Check your email for confirmation if required, then sign in.');};
- $('cloud-reset').onclick=async()=>{let email=$('cloud-email').value.trim();if(!email){status('Enter your email first.');return}let {error}=await client.auth.resetPasswordForEmail(email,{redirectTo:location.href.split('#')[0]});status(error?error.message:'Check your email for password reset instructions.');};
- $('cloud-logout').onclick=async()=>{await client.auth.signOut();user=null;rowId=null;ui();status('Signed out. Local entries remain on this device.');};
- $('cloud-disconnect').onclick=()=>{if(!confirm('Disconnect this project on this device? Local planner entries will remain.'))return;client?.auth.signOut();localStorage.removeItem(confKey);client=null;user=null;rowId=null;ui();status('Disconnected. Local entries remain safe.')};
- $('cloud-upload').onclick=()=>{if(confirm('Upload this device’s planner entries to your cloud account? This will replace the cloud 2027 snapshot, but not your local backup.')){revision++;upload()}};
- $('cloud-refresh').onclick=loadCloud;
+ $('cloud-signup').onclick=async()=>{let {error}=await client.auth.signUp({email:$('cloud-email').value.trim(),password:$('cloud-password').value});status(error?error.message:'Check your email for confirmation if required, then sign in.')};
+ $('cloud-reset').onclick=async()=>{let email=$('cloud-email').value.trim();if(!email){status('Enter your email first.');return}let {error}=await client.auth.resetPasswordForEmail(email,{redirectTo:location.href.split('#')[0]});status(error?error.message:'Check your email for password reset instructions. Note: the planner does not yet have a new-password form.')};
+ $('cloud-logout').onclick=async()=>{cleanup();await client.auth.signOut();user=null;rowId=null;ui();status('Signed out. Local entries remain on this device.')};
+ $('cloud-disconnect').onclick=async()=>{if(!confirm('Disconnect this project on this device? Local planner entries will remain.'))return;cleanup();await client?.auth.signOut();localStorage.removeItem(confKey);client=null;user=null;rowId=null;ui();status('Disconnected. Local entries remain safe.')};
+ $('cloud-upload').onclick=()=>{if(confirm('Upload this device’s planner entries to your cloud account? This replaces the cloud 2027 snapshot. Export a backup first if needed.')){conflict=false;revision++;dirty=true;upload()}};
+ $('cloud-refresh').onclick=()=>{conflict=false;checkCloud(true)};
+ document.addEventListener('visibilitychange',()=>{if(!document.hidden)checkCloud(false)});
+ window.addEventListener('focus',()=>checkCloud(false));
  const c=config();if(c){$('cloud-url').value=c.url;$('cloud-key').value=c.key;connect(c.url,c.key)}else ui();
 })();
 </script></body></html>
