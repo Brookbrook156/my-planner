@@ -52,8 +52,8 @@ if ('serviceWorker' in navigator && location.protocol === 'https:') { navigator.
  const confKey='myPlannerSupabaseConfigV1';
  let client=null,user=null,rowId=null,revision=0,timer=null,writing=false,dirty=false;
  let channel=null,poller=null,lastCloudStamp='',initializing=false,conflict=false;
- const config=()=>{try{return JSON.parse(localStorage.getItem(confKey)||'null')}catch{return null}};
- function ui(){ $('cloud-config').hidden=!!client; $('cloud-auth').hidden=!client||!!user; $('cloud-user').hidden=!user; $('cloud-identity').textContent=user?'Signed in: '+user.email:''; }
+ const config=()=>({url:'https://jgycufhnuxdqmfhdywzp.supabase.co',key:'sb_publishable_Jy-mocC5Jg70KcGAEI0tmQ_SxmaQhZH'});
+ function ui(){ $('cloud-config').hidden=true; $('cloud-auth').hidden=!client||!!user; $('cloud-user').hidden=!user; $('cloud-identity').textContent=user?'Signed in: '+user.email:''; }
  function valid(u,k){return /^https:\/\/[a-z0-9-]+\.supabase\.co\/?$/i.test(u)&&/^(sb_publishable_|eyJ)/.test(k)}
  function editableFocused(){let a=document.activeElement;return a&&appVisible()&&(a.matches('input,textarea,select')||a.isContentEditable)}
  function appVisible(){return !document.getElementById('planner-app').hidden}
@@ -142,7 +142,8 @@ if ('serviceWorker' in navigator && location.protocol === 'https:') { navigator.
  $('cloud-signup').onclick=async()=>{let {error}=await client.auth.signUp({email:$('cloud-email').value.trim(),password:$('cloud-password').value});status(error?error.message:'Check your email for confirmation if required, then sign in.')};
  $('cloud-reset').onclick=async()=>{let email=$('cloud-email').value.trim();if(!email){status('Enter your email first.');return}let {error}=await client.auth.resetPasswordForEmail(email,{redirectTo:location.href.split('#')[0]});status(error?error.message:'Check your email for password reset instructions. Note: the planner does not yet have a new-password form.')};
  $('cloud-logout').onclick=async()=>{cleanup();await client.auth.signOut();user=null;rowId=null;ui();status('Signed out. Local entries remain on this device.')};
- $('cloud-disconnect').onclick=async()=>{if(!confirm('Disconnect this project on this device? Local planner entries will remain.'))return;cleanup();await client?.auth.signOut();localStorage.removeItem(confKey);client=null;user=null;rowId=null;ui();status('Disconnected. Local entries remain safe.')};
+ $('cloud-disconnect').hidden=true;
+  $('cloud-disconnect').onclick=async()=>{if(!confirm('Disconnect this project on this device? Local planner entries will remain.'))return;cleanup();await client?.auth.signOut();localStorage.removeItem(confKey);client=null;user=null;rowId=null;ui();status('Disconnected. Local entries remain safe.')};
  $('cloud-upload').onclick=()=>{if(confirm('Upload this device’s planner entries to your cloud account? This replaces the cloud 2027 snapshot. Export a backup first if needed.')){conflict=false;revision++;dirty=true;upload()}};
  $('cloud-refresh').onclick=()=>{conflict=false;checkCloud(true)};
  document.addEventListener('visibilitychange',()=>{if(!document.hidden)checkCloud(false)});
